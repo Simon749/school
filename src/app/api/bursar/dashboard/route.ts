@@ -3,6 +3,8 @@ import { auth } from '@clerk/nextjs/server';
 import { prisma } from '@/lib/db';
 import { subDays, startOfDay, endOfDay } from 'date-fns';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET() {
   try {
     const { userId } = await auth();
@@ -87,7 +89,6 @@ export async function GET() {
     });
 
     // Count defaulters (students with balance > 0)
-    // This requires calculating per-student balance
     const studentBalances = await prisma.studentFee.groupBy({
       by: ['studentId'],
       _sum: { amountDue: true },
@@ -121,7 +122,11 @@ export async function GET() {
 
     // Recent payments (last 10)
     const recentPayments = await prisma.feePayment.findMany({
-      where: { schoolId, isReversed: false },
+      where: {
+        schoolId,
+        termId: currentTerm?.id || undefined,
+        isReversed: false,
+      },
       include: {
         student: {
           select: {
@@ -137,8 +142,8 @@ export async function GET() {
 
     const formattedRecentPayments = recentPayments.map((p) => ({
       id: p.id,
-      studentName: `${p.student.firstName} ${p.student.lastName}`,
-      stream: p.student.stream.name,
+      studentName: p.student ? `${p.student.firstName} ${p.student.lastName}` : 'Unknown',
+      stream: p.student?.stream?.name || 'Unknown',
       amount: Number(p.amount),
       method: p.paymentMethod,
       paidAt: p.paidAt.toISOString(),
@@ -166,9 +171,9 @@ export async function GET() {
         return {
           id: studentId,
           studentName: student ? `${student.firstName} ${student.lastName}` : 'Unknown',
-          stream: student?.stream.name || 'Unknown',
+          stream: student?.stream?.name || 'Unknown',
           balance,
-          daysOverdue: student
+          daysOverdue: student?.enrollmentDate
             ? Math.floor(
                 (today.getTime() - student.enrollmentDate.getTime()) / (1000 * 60 * 60 * 24)
               )
@@ -205,7 +210,7 @@ export async function GET() {
     }));
 
     // Daily collections (last 7 days)
-    const dailyCollections: any[] = [];
+    const dailyCollections: Array<{ date: string; dayLabel: string; amount: number }> = [];
     for (let i = 6; i >= 0; i--) {
       const date = subDays(today, i);
       const dayResult = await prisma.feePayment.aggregate({
