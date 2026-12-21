@@ -2,79 +2,71 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { requireUser } from '@/lib/auth/current-user';
 import { logAudit, getRequestMetadata } from '@/lib/audit';
-import { getCalendarDay } from '@/lib/calendar';
 import { validateRegisterDate } from '@/lib/attendance/register-date';
+import { getCalendarDay } from '@/lib/calendar';
 
 export async function POST(req: NextRequest) {
-  // 1. Role gating: Only admin or deputy can unlock a register (ATT-08)
+  // 1. Require admin or deputy role
   const guard = await requireUser(['admin', 'deputy']);
   if (!guard.ok) return guard.response;
-  const user = guard.user;
+  const { user } = guard;
 
-  let body;
+  let body: unknown;
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
   }
 
-  const { slotId, date } = body;
+  const { slotId, date } = body as { slotId: string; date: string };
 
-  if (!slotId || typeof slotId !== 'string' || !date || typeof date !== 'string') {
-    return NextResponse.json(
-      { error: 'slotId and date (YYYY-MM-DD) are required' },
-      { status: 400 }
-    );
+  if (!slotId || !date) {
+    return NextResponse.json({ error: 'slotId and date are required' }, { status: 400 });
   }
 
-  // 2. IDOR prevention: Verify slot belongs to caller's school and is published
-  const slot = await prisma.timetableSlot.findUnique({
+  // 2. Verify slot belongs to caller's school (SEC-11: Cross-tenant IDOR prevention)
+  const slot = await prisma.timetableSlot.findFirst({
     where: { id: slotId, schoolId: user.schoolId },
     select: { id: true, dayOfWeek: true },
   });
 
   if (!slot) {
-    return NextResponse.json(
-      { error: 'Invalid, unpublished, or cross-tenant slot' },
-      { status: 404 }
-    );
+    return NextResponse.json({ error: 'Slot not found or not in your school' }, { status: 404 });
   }
 
+  // 3. Validate date format and weekday alignment
   const checked = validateRegisterDate(date, slot.dayOfWeek);
   if (!checked.ok) {
     return NextResponse.json({ error: checked.error }, { status: 400 });
   }
   const attendanceDate = checked.date;
 
-  // 3. Calendar validation (ATT-10)
+  // 4. Validate calendar day (must be a school_day)
   const calendarDay = await getCalendarDay(user.schoolId, attendanceDate);
   if (!calendarDay || calendarDay.dayType !== 'school_day') {
-    return NextResponse.json(
-      { error: `Cannot unlock register on a ${calendarDay?.dayType || 'non-school'} day.` },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: 'Cannot unlock: not a school day' }, { status: 400 });
   }
 
-  const auditMeta = getRequestMetadata(req);
-
+  // 5. Unlock the register (upsert safely handles both existing and missing registers)
   await prisma.$transaction(async (tx) => {
     await tx.lessonRegister.upsert({
       where: { slotId_date: { slotId, date: attendanceDate } },
-      update: {
-        isLocked: false,
-        unlockedBy: user.id, // <-- ADD THIS
-        unlockedAt: new Date(), // <-- ADD THIS
+      update: { 
+        isLocked: false, 
+        unlockedBy: user.id,
+        unlockedAt: new Date()
       },
       create: {
         schoolId: user.schoolId,
         slotId,
         date: attendanceDate,
         isLocked: false,
-        unlockedBy: user.id, // <-- ADD THIS
-        unlockedAt: new Date(), // <-- ADD THIS
+        unlockedBy: user.id,
+        unlockedAt: new Date()
       },
     });
 
+    // 6. Audit the unlock action
     await logAudit(
       {
         schoolId: user.schoolId,
@@ -83,15 +75,11 @@ export async function POST(req: NextRequest) {
         tableName: 'lesson_registers',
         recordId: slotId,
         newData: { slotId, date: attendanceDate.toISOString(), unlockedBy: user.id },
-        ipAddress: auditMeta.ipAddress,
-        userAgent: auditMeta.userAgent,
+        ...getRequestMetadata(req),
       },
       tx
     );
   });
 
-  return NextResponse.json(
-    { success: true, message: 'Register unlocked successfully.' },
-    { status: 200 }
-  );
+  return NextResponse.json({ success: true, message: 'Register unlocked successfully' });
 }

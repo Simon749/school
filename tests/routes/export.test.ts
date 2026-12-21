@@ -228,3 +228,86 @@ describe('legacy download route', () => {
     expect(existsSync(join(process.cwd(), 'src/app/api/export/download/route.ts'))).toBe(false);
   });
 });
+
+describe('Attendance export requests', () => {
+  it.each([
+    'attendance-class',
+    'attendance-student',
+    'attendance-teacher',
+  ])('admin can request %s', async (type) => {
+    signedInAs('admin');
+
+    const res = await post({
+      type,
+      format: 'csv',
+    });
+
+    expect(res.status).toBe(200);
+
+    expect(queueAdd).toHaveBeenCalledTimes(1);
+
+    expect(queueAdd).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        type,
+        format: 'csv',
+        schoolId: 'school-A',
+        userId: 'u-1',
+      })
+    );
+  });
+
+  it('queues student attendance with filters', async () => {
+    signedInAs('admin');
+
+    const filters = {
+      studentId: 'student-001',
+      startDate: '2026-01-01',
+      endDate: '2026-01-31',
+    };
+
+    const res = await post({
+      type: 'attendance-student',
+      format: 'csv',
+      filters,
+    });
+
+    expect(res.status).toBe(200);
+
+    expect(queueAdd).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        type: 'attendance-student',
+        format: 'csv',
+        filters,
+      })
+    );
+  });
+
+  it('queues teacher attendance with filters', async () => {
+    signedInAs('admin');
+
+    const filters = {
+      teacherId: 'teacher-001',
+      startDate: '2026-01-01',
+      endDate: '2026-01-31',
+    };
+
+    const res = await post({
+      type: 'attendance-teacher',
+      format: 'csv',
+      filters,
+    });
+
+    expect(res.status).toBe(200);
+
+    expect(queueAdd).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        type: 'attendance-teacher',
+        format: 'csv',
+        filters,
+      })
+    );
+  });
+});

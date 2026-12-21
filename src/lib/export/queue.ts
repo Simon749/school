@@ -1,13 +1,5 @@
-import { Queue } from 'bullmq';
-import { redis } from '@/lib/redis';
-
-export const exportQueue = new Queue('exports', {
-  connection: redis,
-  defaultJobOptions: {
-    removeOnComplete: 100, // keep last 100 completed jobs
-    removeOnFail: 50,
-  },
-});
+// Centralized export queue configuration
+export { exportQueue } from '@/lib/queue';
 
 export type ExportType =
   | 'attendance-class'
@@ -17,12 +9,13 @@ export type ExportType =
   | 'fees-term'
   | 'fees-defaulters'
   | 'results-markbook'
-  | 'results-portfolio';
+  | 'results-portfolio'
+  | 'students';
 
 export interface ExportJobData {
   type: ExportType;
   schoolId: string;
-  userId: string; // who requested it
-  filters: Record<string, any>; // type-specific filters
+  userId: string;
+  filters: Record<string, any>;
   format: 'csv' | 'pdf';
 }

@@ -5,7 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { queueOfflineAttendance } from '@/lib/offline/attendance-queue';
+import { flushOfflineAttendance, queueOfflineAttendance } from '@/lib/offline/attendance-queue';
 
 type RegisterEntry = {
   studentId: string;
@@ -14,6 +14,16 @@ type RegisterEntry = {
   status: 'present' | 'absent' | 'late' | 'excused' | null;
   absenceReason: string | null;
   marked: boolean;
+};
+
+// ✅ FIX-1: Helper to get YYYY-MM-DD in Africa/Nairobi to prevent UTC skew
+const getTodayNairobi = () => {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Nairobi',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 };
 
 export default function AttendanceRegisterPage() {
@@ -26,12 +36,15 @@ export default function AttendanceRegisterPage() {
   const [submitting, setSubmitting] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
+
+  // ✅ GAP-4: Generate a unique idempotency key per register session
   const [operationId] = useState(() => crypto.randomUUID());
 
   useEffect(() => {
-      const getTodayNairobi = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    setDate(getTodayNairobi());
-    fetch(`/api/attendance/student?slotId=${slotId}&date=${getTodayNairobi()}`)
+    // ✅ FIX-1: Use Nairobi time instead of UTC
+    const today = getTodayNairobi();
+    setDate(today);
+    fetch(`/api/attendance/student?slotId=${slotId}&date=${today}`)
       .then((r) => r.json())
       .then((d) => {
         setSlot(d.slot);
@@ -40,6 +53,23 @@ export default function AttendanceRegisterPage() {
         setLoading(false);
       });
   }, [slotId]);
+
+  // ✅ GAP-1 (Prep): Trigger offline sync on page load and network reconnect
+  useEffect(() => {
+    const handleOnline = () => {
+      flushOfflineAttendance().then(({ synced, conflicts }) => {
+        if (synced > 0) alert(`Successfully synced ${synced} offline register(s).`);
+        if (conflicts > 0) alert(`${conflicts} register(s) conflicted. Please review.`);
+      });
+    };
+    
+    window.addEventListener('online', handleOnline);
+    if (navigator.onLine) {
+      handleOnline(); // Attempt to flush any pending items on load
+    }
+    
+    return () => window.removeEventListener('online', handleOnline);
+  }, []);
 
   function setStatus(studentId: string, status: RegisterEntry['status']) {
     setRegister((prev) => prev.map((e) => (e.studentId === studentId ? { ...e, status } : e)));
@@ -57,46 +87,70 @@ export default function AttendanceRegisterPage() {
       return;
     }
     setSubmitting(true);
+    
     const entries = register
       .filter((e) => e.status !== null)
       .map((e) => ({
         studentId: e.studentId,
         status: e.status!,
-        absenceReason: e.absenceReason ?? undefined,
+        ...(e.absenceReason !== null ? { absenceReason: e.absenceReason } : {}),
       }));
 
-    const res = await fetch('/api/attendance/student', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operationId },
-      body: JSON.stringify({ slotId, date, entries, confirmed }),
-    });
-    const json = await res.json();
+    // ⚠️ TODO: Replace 'CURRENT_USER_ID' with actual user ID from your auth provider 
+    // (e.g., `const { user } = useUser();` if using Clerk, then pass `user.id`)
+    const currentUserId = 'CURRENT_USER_ID'; 
 
-    if (json.requiresConfirmation) {
-      setShowConfirm(true);
-      setSubmitting(false);
-      return;
-    }
+    try {
+      const res = await fetch('/api/attendance/student', {
+        method: 'POST',
+        headers: { 
+          'Content-Type': 'application/json',
+          // ✅ GAP-4: Send idempotency key to prevent duplicate notifications on retry
+          'Idempotency-Key': operationId 
+        },
+        body: JSON.stringify({ slotId, date, entries, confirmed }),
+      });
+      
+      const json = await res.json();
 
-     if (!res.ok) {
-    if (!navigator.onLine || res.status === 503) {
-      const normalizedSlotId = Array.isArray(slotId) ? slotId[0] : slotId;
-      if (!normalizedSlotId || !slot?.schoolId) {
-        alert('Unable to save offline: attendance details are unavailable.');
+      if (json.requiresConfirmation) {
+        setShowConfirm(true);
         setSubmitting(false);
         return;
       }
-      await queueOfflineAttendance({ schoolId: slot.schoolId, slotId: normalizedSlotId, date, entries, markedBy: slot.teacherId });
-      alert('Saved offline. Will sync when connection is restored.');
-      router.push('/teacher');
-      return;
-    }
-    alert(json.error || 'Failed to save');
-    setSubmitting(false);
-    return;
-  }
 
-    router.push('/teacher');
+      if (!res.ok) {
+        // ✅ GAP-1: Fallback to offline queue if network fails or server is down (5xx)
+        if (!navigator.onLine || res.status >= 500) {
+          await queueOfflineAttendance({
+            schoolId: slot.schoolId,
+            slotId: slotId as string,
+            date,
+            entries,
+            markedBy: currentUserId,
+          });
+          alert('Saved offline. Will sync automatically when connection is restored.');
+          router.push('/teacher');
+          return;
+        }
+        alert(json.error || 'Failed to save');
+        setSubmitting(false);
+        return;
+      }
+
+      router.push('/teacher');
+    } catch (error) {
+      // ✅ GAP-1: Catch network errors (e.g., fetch throws on total offline)
+      await queueOfflineAttendance({
+        schoolId: slot.schoolId,
+        slotId: slotId as string,
+        date,
+        entries,
+        markedBy: currentUserId,
+      });
+      alert('Saved offline. Will sync automatically when connection is restored.');
+      router.push('/teacher');
+    }
   }
 
   if (loading) return <div className="p-6">Loading register...</div>;
@@ -131,7 +185,7 @@ export default function AttendanceRegisterPage() {
       </Button>
 
       <div className="space-y-2">
-        {register.map((entry) => (
+        {safeRegister.map((entry) => (
           <Card key={entry.studentId} className={entry.status === 'absent' ? 'border-red-200' : ''}>
             <CardContent className="p-3 flex items-center justify-between gap-3">
               <div className="flex-1">

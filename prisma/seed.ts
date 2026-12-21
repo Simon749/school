@@ -49,7 +49,7 @@
 // RUN:  npx prisma db seed   (or: npx tsx prisma/seed.ts)
 // TIME: expect 1-3 minutes depending on your DB — this inserts ~55k rows.
 
-import { PrismaClient, UserRole } from '@prisma/client';
+   import { PrismaClient, UserRole, ResultStatus } from '@prisma/client';
 import { assertSafeToWipe, syntheticPhone } from './seed-guard';
 import { randomUUID } from 'crypto';
 
@@ -1243,7 +1243,7 @@ async function main() {
     assessmentId: string;
     studentId: string;
     marksObtained: number | null;
-    resultStatus: string;
+    resultStatus: ResultStatus;
     isAbsent: boolean;
     submittedAt: Date | null;
   };
@@ -1290,7 +1290,7 @@ async function main() {
         for (const student of studentsInStream) {
           const roll = rand();
           let marksObtained: number | null = null;
-          let resultStatus = 'not_entered';
+          let resultStatus: 'not_entered' | 'absent' | 'scored' = 'not_entered';
           let isAbsent = false;
 
           if (roll < 0.05) {

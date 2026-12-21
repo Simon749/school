@@ -125,6 +125,115 @@ export const exportWorker = new Worker(
         contentType = 'text/csv';
         break;
 
+      case 'attendance-student': {
+        const { startDate, endDate, streamId, studentId } = filters;
+
+        const attendances = await prisma.studentLessonAttendance.findMany({
+          where: {
+            schoolId,
+            date: { gte: new Date(startDate as string), lte: new Date(endDate as string) },
+            studentId: studentId ? (studentId as string) : undefined,
+            slot: streamId ? { streamId: streamId as string } : undefined,
+          },
+          include: {
+            student: { select: { firstName: true, lastName: true, admissionNumber: true } },
+            slot: { include: { learningArea: { select: { name: true } } } },
+          },
+          orderBy: [{ date: 'asc' }],
+        });
+
+        const studentSummary = new Map<
+          string,
+          {
+            name: string;
+            admissionNumber: string;
+            present: number;
+            late: number;
+            absent: number;
+            excused: number;
+            total: number;
+          }
+        >();
+
+        for (const att of attendances as any[]) {
+          const sId = att.studentId;
+          if (!studentSummary.has(sId)) {
+            studentSummary.set(sId, {
+              name: `${att.student?.firstName ?? ''} ${att.student?.lastName ?? ''}`.trim(),
+              admissionNumber: att.student?.admissionNumber || 'N/A',
+              present: 0,
+              late: 0,
+              absent: 0,
+              excused: 0,
+              total: 0,
+            });
+          }
+          const summary = studentSummary.get(sId)!;
+          summary.total += 1;
+          if (att.status === 'present') summary.present += 1;
+          else if (att.status === 'late') summary.late += 1;
+          else if (att.status === 'absent') summary.absent += 1;
+          else if (att.status === 'excused') summary.excused += 1;
+        }
+
+        const csvData = Array.from(studentSummary.values()).map((s) => ({
+          Admission_No: sanitizeCsvCell(s.admissionNumber),
+          Student_Name: sanitizeCsvCell(s.name),
+          Total_Lessons: s.total,
+          Present: s.present,
+          Late: s.late,
+          Absent: s.absent,
+          Excused: s.excused,
+          Attendance_Rate:
+            s.total > 0 ? `${(((s.present + s.late) / s.total) * 100).toFixed(1)}%` : '0%',
+        }));
+
+        content = Papa.unparse(csvData);
+        filename = `attendance-student-summary-${startDate}-${endDate}.csv`;
+        contentType = 'text/csv';
+        break;
+      }
+
+      case 'attendance-teacher': {
+        const { startDate, endDate, teacherId } = filters;
+
+        const records = await prisma.teacherAttendance.findMany({
+          where: {
+            schoolId,
+            date: { gte: new Date(startDate as string), lte: new Date(endDate as string) },
+            teacherId: teacherId ? (teacherId as string) : undefined,
+          },
+          include: {
+            teacher: { select: { user: { select: { firstName: true, lastName: true } } } },
+            slot: {
+              include: {
+                learningArea: { select: { name: true } },
+                period: { select: { name: true, startTime: true } },
+              },
+            },
+          },
+          orderBy: [{ date: 'asc' }],
+        });
+
+        const csvData = (records as any[]).map((r) => ({
+          Date: r.date.toISOString().split('T')[0],
+          Teacher_Name: sanitizeCsvCell(
+            `${r.teacher?.user?.firstName ?? ''} ${r.teacher?.user?.lastName ?? ''}`.trim()
+          ),
+          Period: sanitizeCsvCell(r.slot?.period?.name || 'Unknown'),
+          Start_Time: sanitizeCsvCell(r.slot?.period?.startTime || ''),
+          Learning_Area: sanitizeCsvCell(r.slot?.learningArea?.name || 'Unknown'),
+          Status: sanitizeCsvCell(r.status),
+          Minutes_Late: r.minutesLate ?? 0,
+          Lesson_Notes: sanitizeCsvCell(r.lessonNotes || ''),
+        }));
+
+        content = Papa.unparse(csvData);
+        filename = `attendance-teacher-log-${startDate}-${endDate}.csv`;
+        contentType = 'text/csv';
+        break;
+      }
+
       case 'fees-defaulters': {
         const termId = filters.termId as string;
 
