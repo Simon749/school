@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { queueOfflineAttendance } from '@/lib/offline/attendance-queue';
 
 type RegisterEntry = {
   studentId: string;
@@ -25,11 +26,12 @@ export default function AttendanceRegisterPage() {
   const [submitting, setSubmitting] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
+  const [operationId] = useState(() => crypto.randomUUID());
 
   useEffect(() => {
-    const today = new Date().toISOString().split('T')[0] ?? '';
-    setDate(today);
-    fetch(`/api/attendance/student?slotId=${slotId}&date=${today}`)
+      const getTodayNairobi = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    setDate(getTodayNairobi());
+    fetch(`/api/attendance/student?slotId=${slotId}&date=${getTodayNairobi()}`)
       .then((r) => r.json())
       .then((d) => {
         setSlot(d.slot);
@@ -60,12 +62,12 @@ export default function AttendanceRegisterPage() {
       .map((e) => ({
         studentId: e.studentId,
         status: e.status!,
-        absenceReason: e.absenceReason,
+        absenceReason: e.absenceReason ?? undefined,
       }));
 
     const res = await fetch('/api/attendance/student', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operationId },
       body: JSON.stringify({ slotId, date, entries, confirmed }),
     });
     const json = await res.json();
@@ -76,11 +78,23 @@ export default function AttendanceRegisterPage() {
       return;
     }
 
-    if (!res.ok) {
-      alert(json.error || 'Failed to save');
-      setSubmitting(false);
+     if (!res.ok) {
+    if (!navigator.onLine || res.status === 503) {
+      const normalizedSlotId = Array.isArray(slotId) ? slotId[0] : slotId;
+      if (!normalizedSlotId || !slot?.schoolId) {
+        alert('Unable to save offline: attendance details are unavailable.');
+        setSubmitting(false);
+        return;
+      }
+      await queueOfflineAttendance({ schoolId: slot.schoolId, slotId: normalizedSlotId, date, entries, markedBy: slot.teacherId });
+      alert('Saved offline. Will sync when connection is restored.');
+      router.push('/teacher');
       return;
     }
+    alert(json.error || 'Failed to save');
+    setSubmitting(false);
+    return;
+  }
 
     router.push('/teacher');
   }
