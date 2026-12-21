@@ -1,18 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { notificationQueue } from '@/lib/queue'; // Import to assert on the mock
 
+// 1. Define ALL mock functions needed by the unified worker
 const slotFindUnique = vi.fn();
+const slotFindFirst = vi.fn();
+const schoolFindUnique = vi.fn();
+const teacherFindFirst = vi.fn();
 const calendarFindUnique = vi.fn();
 const teacherAttUpsert = vi.fn();
 const teacherAttFindUnique = vi.fn();
 const studentAttUpsert = vi.fn();
+const studentAttFindUnique = vi.fn();
+const studentAttUpdate = vi.fn();
 const lessonRegisterUpsert = vi.fn();
 const userFindFirst = vi.fn();
-const notifAdd = vi.fn().mockResolvedValue({ id: 'notif-1' });
 
 vi.mock('@/lib/db', () => {
   const mockPrisma: any = {};
+  
+  Object.defineProperty(mockPrisma, 'school', {
+    get: () => ({ findUnique: (...a: unknown[]) => schoolFindUnique(...a) }),
+  });
+  Object.defineProperty(mockPrisma, 'teacher', {
+    get: () => ({ findFirst: (...a: unknown[]) => teacherFindFirst(...a) }),
+  });
   Object.defineProperty(mockPrisma, 'timetableSlot', {
-    get: () => ({ findUnique: (...a: unknown[]) => slotFindUnique(...a) }),
+    get: () => ({ 
+      findUnique: (...a: unknown[]) => slotFindUnique(...a),
+      findFirst: (...a: unknown[]) => slotFindFirst(...a),
+    }),
   });
   Object.defineProperty(mockPrisma, 'schoolCalendarDay', {
     get: () => ({ findUnique: (...a: unknown[]) => calendarFindUnique(...a) }),
@@ -24,7 +40,11 @@ vi.mock('@/lib/db', () => {
     }),
   });
   Object.defineProperty(mockPrisma, 'studentLessonAttendance', {
-    get: () => ({ upsert: (...a: unknown[]) => studentAttUpsert(...a) }),
+    get: () => ({ 
+      upsert: (...a: unknown[]) => studentAttUpsert(...a),
+      findUnique: (...a: unknown[]) => studentAttFindUnique(...a),
+      update: (...a: unknown[]) => studentAttUpdate(...a),
+    }),
   });
   Object.defineProperty(mockPrisma, 'lessonRegister', {
     get: () => ({ upsert: (...a: unknown[]) => lessonRegisterUpsert(...a) }),
@@ -33,7 +53,6 @@ vi.mock('@/lib/db', () => {
     get: () => ({ findFirst: (...a: unknown[]) => userFindFirst(...a) }),
   });
 
-  // ✅ FIX: Handle BOTH array and callback forms of Prisma $transaction
   mockPrisma.$transaction = async (arg: any) => {
     if (Array.isArray(arg)) {
       return Promise.all(arg);
@@ -47,44 +66,60 @@ vi.mock('@/lib/db', () => {
   return { prisma: mockPrisma };
 });
 
+// ✅ CRITICAL FIX: Mock inline to completely avoid Vitest hoisting/closure issues
 vi.mock('@/lib/queue', () => ({
-  notificationQueue: { add: (...a: unknown[]) => notifAdd(...a) },
+  notificationQueue: {
+    add: vi.fn().mockResolvedValue({ id: 'notif-job-123' }),
+  },
 }));
 
 vi.mock('@/lib/calendar', () => ({
   getCalendarDay: (...a: unknown[]) => calendarFindUnique(...a),
 }));
 
-// Import the extracted processor function directly, NOT the Worker class instance
-import { processAttendanceJob } from '../../workers/attendance';
+import { processAttendanceJob } from '../../workers/attendance.worker';
 
 const SLOT = '55555555-5555-4555-8555-555555555555';
 const TODAY = '2026-10-26';
 
 beforeEach(() => {
-  // ✅ ADDED teacherAttFindUnique to the reset array
+  // 2. Reset ALL mocks before every test
   for (const m of [
-    slotFindUnique,
-    calendarFindUnique,
-    teacherAttUpsert,
-    teacherAttFindUnique,
-    studentAttUpsert,
-    lessonRegisterUpsert,
-    userFindFirst,
-    notifAdd,
+    slotFindUnique, slotFindFirst, schoolFindUnique, teacherFindFirst,
+    calendarFindUnique, teacherAttUpsert, teacherAttFindUnique,
+    studentAttUpsert, studentAttFindUnique, studentAttUpdate,
+    lessonRegisterUpsert, userFindFirst,
   ]) {
     m.mockReset();
   }
-  slotFindUnique.mockResolvedValue({
+  
+  // Clear the inline notificationQueue mock
+  vi.mocked(notificationQueue.add).mockClear();
+  
+  // 3. Provide default successful return values for ALL validation steps
+  schoolFindUnique.mockResolvedValue({ id: 'school-A', deletedAt: null });
+  teacherFindFirst.mockResolvedValue({ id: 't-1', schoolId: 'school-A' });
+  
+  const defaultSlot = {
     schoolId: 'school-A',
     isPublished: true,
     learningArea: { name: 'Math' },
-  });
+    secondPeriodId: null,
+  };
+  slotFindUnique.mockResolvedValue(defaultSlot);
+  slotFindFirst.mockResolvedValue(defaultSlot);
+  
   calendarFindUnique.mockResolvedValue({ dayType: 'school_day', timetableType: 'normal' });
   teacherAttUpsert.mockResolvedValue({ id: 'att-1' });
   studentAttUpsert.mockResolvedValue({ id: 's-att-1' });
+  
+  // ✅ CRITICAL FIX: Ensure these return objects with an 'id' property
+  studentAttFindUnique.mockResolvedValue({ id: 's-att-1' });
+  studentAttUpdate.mockResolvedValue({ id: 's-att-1' });
+  
   lessonRegisterUpsert.mockResolvedValue({ id: 'reg-1' });
   teacherAttFindUnique.mockResolvedValue(null);
+  userFindFirst.mockResolvedValue({ id: 'parent-1' });
 });
 
 describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
@@ -144,7 +179,9 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
     });
 
     it('throws if slot schoolId does not match payload (R2-05)', async () => {
-      slotFindUnique.mockResolvedValue({ schoolId: 'school-B', isPublished: true });
+      // Prisma's findFirst with a `where` clause returns `null` if no match
+      slotFindFirst.mockResolvedValue(null);
+      
       const job = {
         data: {
           type: 'teacher-check-in',
@@ -166,13 +203,11 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
       };
 
       await expect(processAttendanceJob(job)).rejects.toThrow(
-        'Invalid or unpublished slot at execution time'
+        `Slot ${SLOT} not found, unpublished, or wrong school`
       );
     });
 
-    // ✅ NEW TEST: Prevents silent overwrite (ATT-12)
     it('prevents silent overwrite if teacher already checked in (ATT-12)', async () => {
-      // Simulate an existing record that already has a checkedInAt time
       teacherAttFindUnique.mockResolvedValue({
         id: 'att-existing',
         checkedInAt: new Date('2026-10-26T08:00:00Z'),
@@ -186,26 +221,23 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
             schoolId: 'school-A',
             slotId: SLOT,
             date: TODAY,
-            checkedInAt: new Date('2026-10-26T09:00:00Z').toISOString(), // Attempting to check in later
+            checkedInAt: new Date('2026-10-26T09:00:00Z').toISOString(),
             status: 'present',
           },
         },
       } as any;
 
       await expect(processAttendanceJob(job)).rejects.toThrow('TEACHER_ALREADY_CHECKED_IN');
-
-      // Verify upsert was NEVER called, preventing the overwrite
       expect(teacherAttUpsert).not.toHaveBeenCalled();
     });
 
-    // ✅ NEW TEST: Auto-covers the second period for a double lesson (ATT-12)
     it('auto-covers the second period for a double lesson (ATT-12)', async () => {
       const secondPeriodId = 'second-period-uuid';
-      slotFindUnique.mockResolvedValue({
+      slotFindFirst.mockResolvedValue({
         schoolId: 'school-A',
         isPublished: true,
         learningArea: { name: 'Math' },
-        secondPeriodId, // <-- Slot is a double lesson
+        secondPeriodId,
       });
 
       const job = {
@@ -224,7 +256,6 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
 
       await processAttendanceJob(job);
 
-      // Verify the second period was automatically marked as 'covered'
       expect(teacherAttUpsert).toHaveBeenCalledWith(
         expect.objectContaining({
           where: {
@@ -242,7 +273,6 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
       );
     });
 
-    // ✅ NEW TEST: Worker rejects stale location (ATT-05)
     it('throws if location data is too old (>5 mins) (ATT-05)', async () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date('2026-10-26T08:00:00Z'));
@@ -268,7 +298,6 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
       vi.useRealTimers();
     });
 
-    // ✅ NEW TEST: Worker rejects poor accuracy (ATT-05)
     it('throws if GPS accuracy is too low (>50m) (ATT-05)', async () => {
       const job = {
         data: {
@@ -280,7 +309,7 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
             date: TODAY,
             checkedInAt: new Date().toISOString(),
             locationTimestamp: Date.now(),
-            locationAccuracy: 75, // > 50m
+            locationAccuracy: 75,
           },
         },
       } as any;
@@ -292,7 +321,6 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
 
   describe('student-register job', () => {
     it('processes successfully, locks register, and queues absence alerts for unknown reasons', async () => {
-      userFindFirst.mockResolvedValue({ id: 'parent-1' });
       const job = {
         data: {
           type: 'student-register',
@@ -310,16 +338,17 @@ describe('Attendance Worker Processor (R2-05 / R4-11)', () => {
       };
 
       const result = await processAttendanceJob(job);
-      // 2 student upserts + 1 register upsert = 3. The worker returns length - 1 (which is 2)
       expect(result).toEqual({ ok: true, count: 2 });
 
       expect(lessonRegisterUpsert).toHaveBeenCalledWith(
         expect.objectContaining({
-          update: { isLocked: true },
-          create: expect.objectContaining({ isLocked: true }),
+          update: { isLocked: true, submittedAt: expect.any(Date), submittedBy: 't-1' },
+          create: expect.objectContaining({ isLocked: true, submittedAt: expect.any(Date), submittedBy: 't-1' }),
         })
       );
-      expect(notifAdd).toHaveBeenCalledWith(
+      
+      // Verify the notification queue was called with the correct delay
+      expect(notificationQueue.add).toHaveBeenCalledWith(
         'absence-alert',
         expect.objectContaining({ data: expect.objectContaining({ studentId: 's2' }) }),
         expect.objectContaining({ delay: 15 * 60 * 1000 })
